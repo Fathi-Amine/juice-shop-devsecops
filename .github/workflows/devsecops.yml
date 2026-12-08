@@ -1,11 +1,3 @@
-# DevSecOps pipeline for OWASP Juice Shop
-#   SAST (Semgrep)  ─┐
-#   build image ─┬─ SCA (Syft + Grype)  ─┤
-#                └─ DAST (OWASP ZAP)    ─┴─> Security gate  (+ optional DefectDojo import)
-#
-# Scanners never fail the build themselves: they only produce reports.
-# The single pass/fail decision is made by the `gate` job (security/gate.py + security/thresholds.yml).
-
 name: DevSecOps
 
 on:
@@ -37,7 +29,7 @@ jobs:
     container: semgrep/semgrep
     permissions:
       contents: read
-      security-events: write      # SARIF upload to the Security tab
+      security-events: write
     steps:
       - uses: actions/checkout@v4
 
@@ -69,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write             # push to ghcr.io
+      packages: write
     outputs:
       image: ${{ steps.meta.outputs.image }}
     steps:
@@ -105,7 +97,7 @@ jobs:
     env:
       IMAGE: ${{ needs.build.outputs.image }}
     steps:
-      - uses: actions/checkout@v4      # for .grype.yaml (justified ignores)
+      - uses: actions/checkout@v4
 
       - uses: docker/login-action@v3
         with:
@@ -148,10 +140,9 @@ jobs:
       packages: read
     env:
       IMAGE: ${{ needs.build.outputs.image }}
-      # baseline (passive) on push/PR, full (active) nightly or on demand
       SCAN: ${{ (github.event_name == 'schedule' || inputs.zap_scan == 'full') && 'full' || 'baseline' }}
     steps:
-      - uses: actions/checkout@v4      # for security/zap-rules.conf
+      - uses: actions/checkout@v4    
 
       - uses: docker/login-action@v3
         with:
@@ -197,7 +188,7 @@ jobs:
   gate:
     name: Security gate
     needs: [sast, sca, dast]
-    if: always()                       # run even if a scan job failed, and fail loudly
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -220,38 +211,34 @@ jobs:
         with:
           name: gate-result
           path: gate-result.json
+  #defectdojo:
+    #name: Import into DefectDojo
+    #needs: [sast, sca, dast]
+    #if: always()
+    #runs-on: ${{ vars.DOJO_RUNNER || 'ubuntu-latest' }}
+    #env:
+      #DOJO_URL: ${{ secrets.DOJO_URL }}
+     # DOJO_TOKEN: ${{ secrets.DOJO_TOKEN }}
+    #steps:
+      #- uses: actions/download-artifact@v4
+        #with:
+       #   path: reports
 
-  # ─────────────────────── DEFECTDOJO (optional) ───────────────────
-  # Needs repo secrets DOJO_URL + DOJO_TOKEN. DefectDojo must be reachable from the runner:
-  # set repo variable DOJO_RUNNER=self-hosted to run this job on a self-hosted runner next to it.
-  defectdojo:
-    name: Import into DefectDojo
-    needs: [sast, sca, dast]
-    if: always()
-    runs-on: ${{ vars.DOJO_RUNNER || 'ubuntu-latest' }}
-    env:
-      DOJO_URL: ${{ secrets.DOJO_URL }}
-      DOJO_TOKEN: ${{ secrets.DOJO_TOKEN }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: reports
-
-      - name: Re-import scans
-        run: |
-          if [ -z "$DOJO_URL" ] || [ -z "$DOJO_TOKEN" ]; then
-            echo "DefectDojo not configured (DOJO_URL / DOJO_TOKEN secrets) - skipping"; exit 0
-          fi
-          upload() {   # $1 = DefectDojo parser name, $2 = report file
-            [ -f "$2" ] || { echo "missing $2, skipping"; return 0; }
-            curl -sSf -X POST "$DOJO_URL/api/v2/reimport-scan/" \
-              -H "Authorization: Token $DOJO_TOKEN" \
-              -F "scan_type=$1" -F "file=@$2" \
-              -F "product_type_name=DevSecOps" -F "product_name=Juice Shop" \
-              -F "engagement_name=CI pipeline" -F "auto_create_context=true" \
-              -F "close_old_findings=true" -o /dev/null
-            echo "imported $2 as '$1'"
-          }
-          upload "Semgrep JSON Report" reports/semgrep/semgrep.json
-          upload "Anchore Grype"       reports/grype/grype.json
-          upload "ZAP Scan"            reports/zap/zap.xml
+      #- name: Re-import scans
+        #run: |
+          #if [ -z "$DOJO_URL" ] || [ -z "$DOJO_TOKEN" ]; then
+           # echo "DefectDojo not configured (DOJO_URL / DOJO_TOKEN secrets) - skipping"; exit 0
+          #fi
+          #upload() {
+            #[ -f "$2" ] || { echo "missing $2, skipping"; return 0; }
+            #curl -sSf -X POST "$DOJO_URL/api/v2/reimport-scan/" \
+              #-H "Authorization: Token $DOJO_TOKEN" \
+              #-F "scan_type=$1" -F "file=@$2" \
+              #-F "product_type_name=DevSecOps" -F "product_name=Juice Shop" \
+             # -F "engagement_name=CI pipeline" -F "auto_create_context=true" \
+            #  -F "close_old_findings=true" -o /dev/null
+           # echo "imported $2 as '$1'"
+          #}
+          #upload "Semgrep JSON Report" reports/semgrep/semgrep.json
+          #upload "Anchore Grype"       reports/grype/grype.json
+         # upload "ZAP Scan"            reports/zap/zap.xml
