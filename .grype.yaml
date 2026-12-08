@@ -1,0 +1,9 @@
+# Grype configuration - read automatically from the repository root.
+# Ignored matches move to "ignoredMatches" in the JSON report and are not
+# counted by the gate. Every ignore MUST have a written justification.
+ignore: []
+# Example (OS library in the base image, not reachable by the Node app):
+# ignore:
+#   - vulnerability: CVE-XXXX-YYYYY
+#     package:
+#       name: libgomp1

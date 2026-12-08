@@ -1,0 +1,20 @@
+# Security gate thresholds.
+# The build FAILS if any count below is ABOVE its limit.
+# Juice Shop is vulnerable on purpose, so these strict limits fail at first:
+# that is the point. Fix vulnerabilities and watch the counts go down.
+
+semgrep:            # severities: ERROR / WARNING / INFO
+  ERROR: 0
+  WARNING: 15
+
+grype:              # severities: Critical / High / Medium / Low
+  only_fixed: true  # only count CVEs that have a fixed version (upgradable)
+  Critical: 0
+  High: 0
+
+zap:                # distinct alert types per risk level
+  High: 0
+  Medium: 10
+  ignore_plugins:   # triaged false positives (documented in triage.csv)
+    - 3             # Session ID in URL Rewrite - socket.io transport id, not an auth session
+    - 10096         # Timestamp Disclosure - numeric JSON fields

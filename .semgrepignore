@@ -1,0 +1,14 @@
+# --- Semgrep defaults (a custom file replaces them) ---
+:include .gitignore
+.git/
+node_modules/
+build/
+dist/
+vendor/
+
+# --- Out of scope: we test the application, not its CI or infra ---
+.github/
+*.tf
+
+# Coding-challenge answer snippets: not executed by the app
+data/static/codefixes/

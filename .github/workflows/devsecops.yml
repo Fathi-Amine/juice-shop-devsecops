@@ -1,0 +1,257 @@
+# DevSecOps pipeline for OWASP Juice Shop
+#   SAST (Semgrep)  ─┐
+#   build image ─┬─ SCA (Syft + Grype)  ─┤
+#                └─ DAST (OWASP ZAP)    ─┴─> Security gate  (+ optional DefectDojo import)
+#
+# Scanners never fail the build themselves: they only produce reports.
+# The single pass/fail decision is made by the `gate` job (security/gate.py + security/thresholds.yml).
+
+name: DevSecOps
+
+on:
+  push:
+    branches: [master, main, develop]
+  pull_request:
+  schedule:
+    - cron: "17 2 * * *"          # nightly: full (active) ZAP scan
+  workflow_dispatch:
+    inputs:
+      zap_scan:
+        description: "ZAP scan type"
+        type: choice
+        options: [baseline, full]
+        default: baseline
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ───────────────────────────── SAST ─────────────────────────────
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    container: semgrep/semgrep
+    permissions:
+      contents: read
+      security-events: write      # SARIF upload to the Security tab
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Semgrep scan
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+          semgrep scan \
+            --config p/owasp-top-ten --config p/javascript --config p/typescript \
+            --metrics=off \
+            --json-output=semgrep.json --sarif-output=semgrep.sarif .
+
+      - name: Upload SARIF to GitHub Security tab (public repos)
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semgrep
+          path: semgrep.json
+
+  # ──────────────────────────── BUILD ─────────────────────────────
+  build:
+    name: Build image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write             # push to ghcr.io
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ───────────────────────────── SCA ──────────────────────────────
+  sca:
+    name: SCA (Syft + Grype)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4      # for .grype.yaml (justified ignores)
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Syft and Grype
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh  | sh -s -- -b "$HOME/.local/bin"
+          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Generate SBOM (Syft)
+        run: |
+          docker pull "$IMAGE"
+          syft "docker:$IMAGE" -o cyclonedx-json=sbom.cdx.json
+
+      - name: Scan SBOM for vulnerabilities (Grype)
+        run: |
+          grype sbom:sbom.cdx.json -o json --file grype.json
+          jq -r '.matches | group_by(.vulnerability.severity)[] | "\(.[0].vulnerability.severity): \(length)"' grype.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: grype
+          path: |
+            grype.json
+            sbom.cdx.json
+
+  # ───────────────────────────── DAST ─────────────────────────────
+  dast:
+    name: DAST (OWASP ZAP)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      # baseline (passive) on push/PR, full (active) nightly or on demand
+      SCAN: ${{ (github.event_name == 'schedule' || inputs.zap_scan == 'full') && 'full' || 'baseline' }}
+    steps:
+      - uses: actions/checkout@v4      # for security/zap-rules.conf
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Start ephemeral test environment
+        run: |
+          docker network create zapnet
+          docker run -d --name app --network zapnet -p 3000:3000 "$IMAGE"
+          timeout 180 bash -c 'until curl -sf http://localhost:3000 >/dev/null; do sleep 3; done'
+          echo "Juice Shop is up"
+
+      - name: ZAP ${{ env.SCAN }} scan
+        run: |
+          mkdir -p zap && cp security/zap-rules.conf zap/ && chmod -R 777 zap
+          args=(-t http://app:3000 -j -c zap-rules.conf -J zap.json -x zap.xml -r zap.html -I)
+          if [ "$SCAN" = "full" ]; then
+            script=zap-full-scan.py
+            args+=(-m 5 -z "-config scanner.maxScanDurationInMins=45")
+          else
+            script=zap-baseline.py
+          fi
+          docker run --rm --network zapnet -v "$PWD/zap:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable "$script" "${args[@]}" \
+            || echo "ZAP exited with code $? - the gate makes the pass/fail decision"
+
+      - name: App logs (on failure)
+        if: failure()
+        run: docker logs app | tail -100
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap
+          path: |
+            zap/zap.json
+            zap/zap.xml
+            zap/zap.html
+
+  # ───────────────────────────── GATE ─────────────────────────────
+  gate:
+    name: Security gate
+    needs: [sast, sca, dast]
+    if: always()                       # run even if a scan job failed, and fail loudly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install pyyaml
+
+      - name: Evaluate thresholds
+        run: python security/gate.py --config security/thresholds.yml --reports reports --out gate-result.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-result
+          path: gate-result.json
+
+  # ─────────────────────── DEFECTDOJO (optional) ───────────────────
+  # Needs repo secrets DOJO_URL + DOJO_TOKEN. DefectDojo must be reachable from the runner:
+  # set repo variable DOJO_RUNNER=self-hosted to run this job on a self-hosted runner next to it.
+  defectdojo:
+    name: Import into DefectDojo
+    needs: [sast, sca, dast]
+    if: always()
+    runs-on: ${{ vars.DOJO_RUNNER || 'ubuntu-latest' }}
+    env:
+      DOJO_URL: ${{ secrets.DOJO_URL }}
+      DOJO_TOKEN: ${{ secrets.DOJO_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+
+      - name: Re-import scans
+        run: |
+          if [ -z "$DOJO_URL" ] || [ -z "$DOJO_TOKEN" ]; then
+            echo "DefectDojo not configured (DOJO_URL / DOJO_TOKEN secrets) - skipping"; exit 0
+          fi
+          upload() {   # $1 = DefectDojo parser name, $2 = report file
+            [ -f "$2" ] || { echo "missing $2, skipping"; return 0; }
+            curl -sSf -X POST "$DOJO_URL/api/v2/reimport-scan/" \
+              -H "Authorization: Token $DOJO_TOKEN" \
+              -F "scan_type=$1" -F "file=@$2" \
+              -F "product_type_name=DevSecOps" -F "product_name=Juice Shop" \
+              -F "engagement_name=CI pipeline" -F "auto_create_context=true" \
+              -F "close_old_findings=true" -o /dev/null
+            echo "imported $2 as '$1'"
+          }
+          upload "Semgrep JSON Report" reports/semgrep/semgrep.json
+          upload "Anchore Grype"       reports/grype/grype.json
+          upload "ZAP Scan"            reports/zap/zap.xml
