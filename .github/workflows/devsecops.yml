@@ -214,34 +214,35 @@ jobs:
         with:
           name: gate-result
           path: gate-result.json
-  #defectdojo:
-    #name: Import into DefectDojo
-    #needs: [sast, sca, dast]
-    #if: always()
-    #runs-on: ${{ vars.DOJO_RUNNER || 'ubuntu-latest' }}
-    #env:
-      #DOJO_URL: ${{ secrets.DOJO_URL }}
-     # DOJO_TOKEN: ${{ secrets.DOJO_TOKEN }}
-    #steps:
-      #- uses: actions/download-artifact@v4
-        #with:
-       #   path: reports
+  defectdojo:
+    name: Import into DefectDojo
+    needs: [sast, sca, dast]
+    if: always()
+    runs-on: ${{ vars.DOJO_RUNNER || 'ubuntu-latest' }}
+    env:
+      DOJO_URL: ${{ secrets.DOJO_URL }}
+      DOJO_TOKEN: ${{ secrets.DOJO_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+          pattern: "{semgrep,grype,zap}"
 
-      #- name: Re-import scans
-        #run: |
-          #if [ -z "$DOJO_URL" ] || [ -z "$DOJO_TOKEN" ]; then
-           # echo "DefectDojo not configured (DOJO_URL / DOJO_TOKEN secrets) - skipping"; exit 0
-          #fi
-          #upload() {
-            #[ -f "$2" ] || { echo "missing $2, skipping"; return 0; }
-            #curl -sSf -X POST "$DOJO_URL/api/v2/reimport-scan/" \
-              #-H "Authorization: Token $DOJO_TOKEN" \
-              #-F "scan_type=$1" -F "file=@$2" \
-              #-F "product_type_name=DevSecOps" -F "product_name=Juice Shop" \
-             # -F "engagement_name=CI pipeline" -F "auto_create_context=true" \
-            #  -F "close_old_findings=true" -o /dev/null
-           # echo "imported $2 as '$1'"
-          #}
-          #upload "Semgrep JSON Report" reports/semgrep/semgrep.json
-          #upload "Anchore Grype"       reports/grype/grype.json
-         # upload "ZAP Scan"            reports/zap/zap.xml
+      - name: Re-import scans
+        run: |
+          if [ -z "$DOJO_URL" ] || [ -z "$DOJO_TOKEN" ]; then
+            echo "DefectDojo not configured (DOJO_URL / DOJO_TOKEN secrets) - skipping"; exit 0
+          fi
+          upload() {
+            [ -f "$2" ] || { echo "missing $2, skipping"; return 0; }
+            curl -sSf -X POST "$DOJO_URL/api/v2/reimport-scan/" \
+              -H "Authorization: Token $DOJO_TOKEN" \
+              -F "scan_type=$1" -F "file=@$2" \
+              -F "product_type_name=DevSecOps" -F "product_name=Juice Shop" \
+              -F "engagement_name=CI pipeline" -F "auto_create_context=true" \
+              -F "close_old_findings=true" -o /dev/null
+            echo "imported $2 as '$1'"
+          }
+          upload "Semgrep JSON Report" reports/semgrep/semgrep.json
+          upload "Anchore Grype"       reports/grype/grype.json
+          upload "ZAP Scan"            reports/zap/zap.xml
