@@ -5,7 +5,7 @@ on:
     branches: [master, main, develop]
   pull_request:
   schedule:
-    - cron: "17 2 * * *"          # nightly: full (active) ZAP scan
+    - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
       zap_scan:
@@ -22,7 +22,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ───────────────────────────── SAST ─────────────────────────────
   sast:
     name: SAST (Semgrep)
     runs-on: ubuntu-latest
@@ -55,7 +54,6 @@ jobs:
           name: semgrep
           path: semgrep.json
 
-  # ──────────────────────────── BUILD ─────────────────────────────
   build:
     name: Build image
     runs-on: ubuntu-latest
@@ -88,7 +86,6 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # ───────────────────────────── SCA ──────────────────────────────
   sca:
     name: SCA (Syft + Grype)
     needs: build
@@ -132,7 +129,6 @@ jobs:
             grype.json
             sbom.cdx.json
 
-  # ───────────────────────────── DAST ─────────────────────────────
   dast:
     name: DAST (OWASP ZAP)
     needs: build
@@ -186,7 +182,6 @@ jobs:
             zap/zap.xml
             zap/zap.html
 
-  # ───────────────────────────── GATE ─────────────────────────────
   gate:
     name: Security gate
     needs: [sast, sca, dast]

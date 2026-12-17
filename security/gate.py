@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Security gate.
-
-Reads the Semgrep, Grype and ZAP JSON reports produced by the pipeline,
-counts findings per severity and FAILS (exit 1) if any count is above the
-limit defined in thresholds.yml. Writes a summary table to the GitHub job
-summary and an optional JSON result (useful for metrics over time).
-
-Usage: python security/gate.py --config security/thresholds.yml --reports reports [--out gate-result.json]
-"""
 import argparse
 import json
 import os
@@ -28,38 +19,34 @@ def find_report(reports_dir: str, name: str) -> Path:
 
 
 def semgrep_counts(path: Path) -> Counter:
-    """Semgrep severities: ERROR / WARNING / INFO."""
     data = json.loads(path.read_text())
     return Counter(r["extra"]["severity"] for r in data.get("results", []))
 
 
 def grype_counts(path: Path, only_fixed: bool) -> Counter:
-    """Grype severities: Critical / High / Medium / Low / Negligible / Unknown.
-    Matches ignored through .grype.yaml are already moved to 'ignoredMatches'."""
     data = json.loads(path.read_text())
     counts = Counter()
     for match in data.get("matches", []):
         vuln = match["vulnerability"]
         if only_fixed and vuln.get("fix", {}).get("state") != "fixed":
-            continue  # no patch available: cannot be fixed by upgrading
+            continue
         counts[vuln["severity"]] += 1
     return counts
 
 
 def zap_counts(path: Path, ignored_plugins: set) -> Counter:
-    """ZAP: counts distinct alert types (not every URL instance) per risk level."""
     data = json.loads(path.read_text())
     counts = Counter()
     for site in data.get("site", []):
         for alert in site.get("alerts", []):
             if int(alert.get("pluginid", -1)) in ignored_plugins:
-                continue  # triaged false positive
+                continue
             counts[ZAP_RISK.get(str(alert.get("riskcode")), "Unknown")] += 1
     return counts
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="security/thresholds.yml")
     parser.add_argument("--reports", default="reports")
     parser.add_argument("--out", help="write the result as JSON to this file")
@@ -77,7 +64,6 @@ def main() -> int:
     rows, failed = [], False
     for tool, limits in cfg.items():
         for level, limit in limits.items():
-            # skip options such as only_fixed (bool) or ignore_plugins (list)
             if isinstance(limit, bool) or not isinstance(limit, int):
                 continue
             found = counts[tool].get(level, 0)
